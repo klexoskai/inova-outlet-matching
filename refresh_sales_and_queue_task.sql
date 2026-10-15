@@ -1,0 +1,81 @@
+-- Daily sales enrichment and queue refresh.
+-- The task first materializes the enriched sales table, then rebuilds the queue
+-- with unmatched, deduplicated Hong Kong ship-to codes.
+
+CREATE OR REPLACE TASK APPS.OUTLET_MATCHING.TASK_REFRESH_QUEUED_OUTLETS
+    SCHEDULE = 'USING CRON 0 1 * * * UTC'
+    WAREHOUSE = DEV_WH_XS
+AS
+BEGIN
+    CREATE OR REPLACE TABLE APPS.OUTLET_MATCHING.FACT_DISTRIBUTOR_SALES_HK_ENRICHED AS
+    WITH zuellig_lookup AS (
+        SELECT
+            TRIM("SHIP TO CODE") AS SHIP_TO_CODE,
+            "SHIP TO NAME" AS SHIP_TO_NAME,
+            TRIM(CONCAT_WS(
+                ' ',
+                NULLIF(TRIM("SHIP TO ADDRESS 1"), ''),
+                NULLIF(TRIM("SHIP TO ADDRESS 2"), ''),
+                NULLIF(TRIM("SHIP TO ADDRESS 3"), '')
+            )) AS SHIP_TO_ADDRESS_FULL
+        FROM PROD_RAW.ZUELLIG.HK_SALES_ZUELLIG
+        WHERE "SHIP TO CODE" IS NOT NULL
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY TRIM("SHIP TO CODE")
+            ORDER BY
+                "SHIP TO NAME",
+                "SHIP TO ADDRESS 1",
+                "SHIP TO ADDRESS 2",
+                "SHIP TO ADDRESS 3"
+        ) = 1
+    )
+    SELECT
+        f.*,
+        z.SHIP_TO_NAME,
+        z.SHIP_TO_ADDRESS_FULL,
+        z.SHIP_TO_CODE IS NOT NULL AS ZUELLIG_MATCHED,
+        AI_EMBED(
+            'snowflake-arctic-embed-m-v1.5',
+            COALESCE(z.SHIP_TO_NAME, '')
+        ) AS NAME_VECTOR,
+        AI_EMBED(
+            'snowflake-arctic-embed-m-v1.5',
+            COALESCE(z.SHIP_TO_ADDRESS_FULL, '')
+        ) AS ADDRESS_VECTOR
+    FROM PROD_DATA_MART.STAR_SCHEMA.FACT_DISTRIBUTOR_SALES_V2 f
+    LEFT JOIN zuellig_lookup z
+        ON TRIM(f.SHIP_TO_CODE) = z.SHIP_TO_CODE
+    WHERE f.DESTINATION_COUNTRY_CODE = 'HK';
+
+    CREATE OR REPLACE TABLE APPS.OUTLET_MATCHING.QUEUED_OUTLETS AS
+    SELECT
+        SHIP_TO_CODE AS SOURCE_OUTLET_KEY,
+        SHIP_TO_CODE AS SOURCE_ACCOUNT_VOD,
+        SHIP_TO_NAME AS SOURCE_ACCOUNT_NAME,
+        SHIP_TO_ADDRESS_FULL AS SOURCE_FULL_ADDRESS,
+        DESTINATION_COUNTRY_CODE AS SOURCE_COUNTRY_CODE,
+        CURRENT_TIMESTAMP() AS CREATED_AT
+    FROM APPS.OUTLET_MATCHING.FACT_DISTRIBUTOR_SALES_HK_ENRICHED s
+    WHERE s.DESTINATION_COUNTRY_CODE = 'HK'
+      AND s.SHIP_TO_CODE IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM APPS.OUTLET_MATCHING.MATCHED_OUTLETS_DISTRIBUTORS m
+          WHERE TRIM(m.SHIPTO) = TRIM(s.SHIP_TO_CODE)
+      )
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY s.SHIP_TO_CODE
+        ORDER BY s.SHIP_TO_NAME, s.SHIP_TO_ADDRESS_FULL
+    ) = 1;
+END;
+
+ALTER TASK APPS.OUTLET_MATCHING.TASK_REFRESH_QUEUED_OUTLETS RESUME;
+
+-- Ad hoc test run: execute once immediately without waiting for the schedule.
+-- EXECUTE TASK APPS.OUTLET_MATCHING.TASK_REFRESH_QUEUED_OUTLETS;
+
+-- Optional validation after an ad hoc run.
+-- SELECT
+--     COUNT(*) AS QUEUED_ROWS,
+--     COUNT(DISTINCT SOURCE_OUTLET_KEY) AS DISTINCT_SHIP_TO_CODES
+-- FROM APPS.OUTLET_MATCHING.QUEUED_OUTLETS;
